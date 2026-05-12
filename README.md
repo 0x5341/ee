@@ -11,6 +11,11 @@
   - edit: `i` -> insert
   - edit: `<leader>u` -> ui（leader 初期値は Space）
   - ui: `Ctrl+Q` -> 終了
+- 見た目:
+  - カーソルは細線（terminal cursor bar）を優先して表示
+  - terminal cursor が使えない場合は `|` 文字をフォールバック表示（`EE_DISABLE_TERM_CURSOR=1`）
+  - 下部ステータスバーに `mode / cursor位置 / file path / dirty(*)` を表示
+  - キーシーケンスが未完了（例: edit mode で `<leader>` 入力直後）のとき、右下にモード別キーマップをポップアップ表示
 - ファイル:
   - 起動時に単一ファイルを読み込み（存在しない場合は新規バッファとして扱う）
   - 保存機能（内部コマンド）あり

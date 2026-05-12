@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 var ErrNoFilePath = errors.New("no file path set")
@@ -13,11 +14,13 @@ type Config struct {
 }
 
 type Editor struct {
-	state         State
-	filePath      string
-	leader        rune
-	leaderPending bool
-	shouldQuit    bool
+	state           State
+	filePath        string
+	leader          rune
+	shouldQuit      bool
+	bindings        map[Mode][]Binding
+	pendingSequence []KeyEvent
+	pendingLabels   []string
 }
 
 func New(cfg Config) (*Editor, error) {
@@ -29,10 +32,16 @@ func New(cfg Config) (*Editor, error) {
 		return nil, errors.New("leader key cannot be a newline")
 	}
 
-	return &Editor{
-		state:  NewState(),
-		leader: leader,
-	}, nil
+	editor := &Editor{
+		state:    NewState(),
+		leader:   leader,
+		bindings: map[Mode][]Binding{},
+	}
+
+	if err := editor.registerDefaultBindings(); err != nil {
+		return nil, err
+	}
+	return editor, nil
 }
 
 func (e *Editor) Mode() Mode {
@@ -51,6 +60,10 @@ func (e *Editor) ShouldQuit() bool {
 	return e.shouldQuit
 }
 
+func (e *Editor) Dirty() bool {
+	return e.state.Dirty
+}
+
 func (e *Editor) Text() string {
 	return e.state.Text()
 }
@@ -60,13 +73,18 @@ func (e *Editor) FilePath() string {
 }
 
 func (e *Editor) HandleKey(event KeyEvent) error {
-	switch e.state.Mode {
-	case ModeInsert:
-		e.handleInsertModeKey(event)
-	case ModeEdit:
-		e.handleEditModeKey(event)
-	case ModeUI:
-		e.handleUIModeKey(event)
+	handled, err := e.handleModeBinding(event)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return nil
+	}
+
+	e.clearPendingSequence()
+
+	if e.state.Mode == ModeInsert && event.Type == KeyRune {
+		e.state.InsertRune(event.Rune)
 	}
 	return nil
 }
@@ -87,7 +105,7 @@ func (e *Editor) Open(path string) error {
 	e.filePath = cleanPath
 	e.state.SetText(string(data))
 	e.state.Mode = ModeInsert
-	e.leaderPending = false
+	e.clearPendingSequence()
 	e.shouldQuit = false
 	return nil
 }
@@ -108,65 +126,82 @@ func (e *Editor) SaveAs(path string) error {
 	return e.Save()
 }
 
-func (e *Editor) handleInsertModeKey(event KeyEvent) {
-	switch event.Type {
-	case KeyEsc:
-		e.state.Mode = ModeEdit
-		e.leaderPending = false
-	case KeyRune:
-		e.state.InsertRune(event.Rune)
-	case KeyEnter:
-		e.state.InsertRune('\n')
-	case KeyBackspace:
-		e.state.Backspace()
-	case KeyLeft:
-		e.state.MoveLeft()
-	case KeyRight:
-		e.state.MoveRight()
-	case KeyUp:
-		e.state.MoveUp()
-	case KeyDown:
-		e.state.MoveDown()
+func (e *Editor) DisplayFilePath() string {
+	if strings.TrimSpace(e.filePath) == "" {
+		return "[No Name]"
 	}
+	return e.filePath
 }
 
-func (e *Editor) handleEditModeKey(event KeyEvent) {
-	if event.Type == KeyRune {
-		if e.leaderPending {
-			e.leaderPending = false
-			if event.Rune == 'u' {
-				e.state.Mode = ModeUI
-			}
-			return
-		}
-
-		if event.Rune == 'i' {
-			e.state.Mode = ModeInsert
-			return
-		}
-		if event.Rune == e.leader {
-			e.leaderPending = true
-			return
-		}
-	}
-
-	switch event.Type {
-	case KeyLeft:
-		e.state.MoveLeft()
-	case KeyRight:
-		e.state.MoveRight()
-	case KeyUp:
-		e.state.MoveUp()
-	case KeyDown:
-		e.state.MoveDown()
-	}
+func (e *Editor) RegisterKeyBinding(binding Binding) error {
+	return addBinding(e.bindings, binding)
 }
 
-func (e *Editor) handleUIModeKey(event KeyEvent) {
-	switch event.Type {
-	case KeyCtrlQ:
-		e.shouldQuit = true
-	case KeyEsc:
-		e.state.Mode = ModeEdit
+func (e *Editor) KeymapEntries(mode Mode) []KeymapEntry {
+	return keymapEntries(e.bindings[mode], e.leader)
+}
+
+func (e *Editor) PendingSequence() string {
+	return strings.Join(e.pendingLabels, " ")
+}
+
+func (e *Editor) handleModeBinding(event KeyEvent) (bool, error) {
+	bindings := e.bindings[e.state.Mode]
+	if len(bindings) == 0 {
+		return false, nil
 	}
+
+	candidate := make([]KeyEvent, 0, len(e.pendingSequence)+1)
+	candidate = append(candidate, e.pendingSequence...)
+	candidate = append(candidate, event)
+
+	var prefixBinding *Binding
+	var exactBinding *Binding
+	for i := range bindings {
+		binding := &bindings[i]
+		if !binding.matchesPrefix(candidate) {
+			continue
+		}
+		if prefixBinding == nil {
+			prefixBinding = binding
+		}
+		if len(binding.Sequence) == len(candidate) {
+			exactBinding = binding
+			break
+		}
+	}
+
+	if exactBinding != nil {
+		e.clearPendingSequence()
+		if err := exactBinding.Handler(e); err != nil {
+			return false, err
+		}
+		e.clearPendingSequence()
+		return true, nil
+	}
+
+	if prefixBinding != nil {
+		e.pendingSequence = candidate
+		e.pendingLabels = prefixBinding.labelsUntil(len(candidate), e.leader)
+		return true, nil
+	}
+
+	return false, nil
+}
+
+func (e *Editor) clearPendingSequence() {
+	if len(e.pendingSequence) == 0 && len(e.pendingLabels) == 0 {
+		return
+	}
+	e.pendingSequence = nil
+	e.pendingLabels = nil
+}
+
+func (e *Editor) registerDefaultBindings() error {
+	for _, binding := range defaultBindings(e.leader) {
+		if err := e.RegisterKeyBinding(binding); err != nil {
+			return err
+		}
+	}
+	return nil
 }
